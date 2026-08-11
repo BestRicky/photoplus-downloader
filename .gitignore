@@ -1,0 +1,25 @@
+node_modules/
+dist/
+coverage/
+.DS_Store
+
+# Downloaded media and resumable state must never be committed.
+downloads/
+*.part
+.photoplus/
+*.sqlite
+*.sqlite-*
+*.log
+*.zip
+*.tar
+*.tar.gz
+manifest*.json
+manifest*.jsonl
+
+# This local investigation contains authorized event metadata, not OSS fixtures.
+/docs/research/photoplus-live-*.md
+
+# Never commit credentials, signed URLs, or owner share links.
+.env
+.env.*
+!.env.example
