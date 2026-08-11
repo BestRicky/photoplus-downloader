@@ -83,19 +83,37 @@ function dateFromUnixSeconds(
     return undefined;
   }
 
-  const parts = new Intl.DateTimeFormat("en-US", {
-    day: "2-digit",
-    month: "2-digit",
-    timeZone,
-    year: "numeric",
-  }).formatToParts(new Date(value * 1_000));
+  const instant = new Date(value * 1_000);
+
+  if (Number.isNaN(instant.getTime())) {
+    return undefined;
+  }
+
+  let parts: Intl.DateTimeFormatPart[];
+
+  try {
+    parts = new Intl.DateTimeFormat("en-US", {
+      day: "2-digit",
+      month: "2-digit",
+      timeZone,
+      year: "numeric",
+    }).formatToParts(instant);
+  } catch {
+    return undefined;
+  }
   const part = (type: Intl.DateTimeFormatPartTypes): string | undefined =>
     parts.find((candidate) => candidate.type === type)?.value;
   const year = part("year");
   const month = part("month");
   const day = part("day");
 
-  return year && month && day ? `${year}-${month}-${day}` : undefined;
+  return year &&
+    month &&
+    day &&
+    /^\d{4}$/u.test(year) &&
+    isCalendarDate(year, month, day)
+    ? `${year}-${month}-${day}`
+    : undefined;
 }
 
 export function chooseCaptureDate(

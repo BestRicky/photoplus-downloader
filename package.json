@@ -7,6 +7,15 @@
   "bin": {
     "photoplus-downloader": "./dist/cli.js"
   },
+  "files": [
+    "dist",
+    "docs/README.zh-CN.md",
+    "docs/protocol.md",
+    "docs/spec.md",
+    "LICENSE",
+    "README.md",
+    "SECURITY.md"
+  ],
   "engines": {
     "node": ">=22.12.0"
   },
@@ -17,6 +26,7 @@
     "dev": "tsx src/cli.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
+    "pack:check": "node scripts/verify-package.mjs",
     "test": "vitest run",
     "test:watch": "vitest"
   },

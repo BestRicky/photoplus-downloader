@@ -15,19 +15,38 @@ const WINDOWS_RESERVED_NAME =
 const UNSAFE_CHARACTERS = /[<>:"/\\|?*\u0000-\u001f\u007f]/gu;
 const DATE_DIRECTORY = /^(?:\d{4}-\d{2}-\d{2}|unknown-date)$/u;
 const SAFE_EXTENSION = /^[a-z0-9]{1,10}$/u;
+const MAX_SEGMENT_BYTES = 240;
 
-function truncate(value: string, maximumCharacters: number): string {
-  return [...value].slice(0, maximumCharacters).join("");
+function truncateUtf8(value: string, maximumBytes: number): string {
+  let bytes = 0;
+  let result = "";
+
+  for (const character of value) {
+    const characterBytes = Buffer.byteLength(character, "utf8");
+
+    if (bytes + characterBytes > maximumBytes) {
+      break;
+    }
+
+    result += character;
+    bytes += characterBytes;
+  }
+
+  return result;
 }
 
-function safeSegment(value: string, fallback: string): string {
+function safeSegment(
+  value: string,
+  fallback: string,
+  maximumBytes: number,
+): string {
   const normalized = value
     .normalize("NFC")
     .replace(UNSAFE_CHARACTERS, "_")
     .replace(/^\.+/u, "")
     .replace(/[ .]+$/u, "")
     .trim();
-  const available = truncate(normalized || fallback, 96);
+  const available = truncateUtf8(normalized || fallback, maximumBytes);
 
   return WINDOWS_RESERVED_NAME.test(available) ? `${available}_` : available;
 }
@@ -63,10 +82,22 @@ export function buildRelativeOutputPath(input: OutputPathInput): string {
     throw new Error("Album ID, photo ID, and rank must be positive integers");
   }
 
-  const album = `${safeSegment(input.albumName, "album")}__album-${input.albumId}`;
+  const albumSuffix = `__album-${input.albumId}`;
+  const album = `${safeSegment(
+    input.albumName,
+    "album",
+    MAX_SEGMENT_BYTES - Buffer.byteLength(albumSuffix, "utf8"),
+  )}${albumSuffix}`;
   const rank = String(input.rank).padStart(4, "0");
-  const photo = safeSegment(originalStem(input.photoName), "photo");
-  const filename = `${rank}__pic-${input.photoId}__${photo}.${extension}`;
+  const filenamePrefix = `${rank}__pic-${input.photoId}__`;
+  const filenameSuffix = `.${extension}`;
+  const photo = safeSegment(
+    originalStem(input.photoName),
+    "photo",
+    MAX_SEGMENT_BYTES -
+      Buffer.byteLength(filenamePrefix + filenameSuffix, "utf8"),
+  );
+  const filename = `${filenamePrefix}${photo}${filenameSuffix}`;
 
   return path.posix.join(input.captureDate, album, filename);
 }

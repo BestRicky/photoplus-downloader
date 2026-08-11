@@ -50,4 +50,22 @@ describe("chooseCaptureDate", () => {
       }),
     ).toEqual({ date: "2026-08-04", source: "album_date" });
   });
+
+  it("falls back when an API timestamp is outside the JavaScript date range", () => {
+    expect(
+      chooseCaptureDate({
+        apiExifTimestampSeconds: Number.MAX_SAFE_INTEGER,
+        albumDate: "2026-08-04",
+      }),
+    ).toEqual({ date: "2026-08-04", source: "album_date" });
+  });
+
+  it("falls back when an API timestamp formats outside four-digit years", () => {
+    expect(
+      chooseCaptureDate({
+        apiExifTimestampSeconds: 253_402_300_800,
+        albumDate: "2026-08-04",
+      }),
+    ).toEqual({ date: "2026-08-04", source: "album_date" });
+  });
 });

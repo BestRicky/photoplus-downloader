@@ -1,34 +1,40 @@
-import type { FileHandle } from "node:fs/promises";
-import { open, unlink } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+import { prepareRegularDatabaseFile } from "./safe-output.js";
 
 export interface OutputLock {
   release(): Promise<void>;
 }
 
+function isBusyDatabase(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /database is (?:busy|locked)|SQLITE_BUSY/iu.test(error.message)
+  );
+}
+
 export async function acquireOutputLock(
-  outputRoot: string,
+  managedDirectory: string,
 ): Promise<OutputLock> {
-  const lockPath = path.join(outputRoot, ".photoplus", "download.lock");
-  let handle: FileHandle;
+  const lockPath = path.join(managedDirectory, "download-lock.sqlite");
+  await prepareRegularDatabaseFile(lockPath);
+  const database = new DatabaseSync(lockPath);
 
   try {
-    handle = await open(lockPath, "wx", 0o600);
+    database.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+    database.close();
+
+    if (isBusyDatabase(error)) {
       throw new Error(
-        `Another downloader may be using this output directory. Remove ${lockPath} only after confirming no downloader is running.`,
+        `Another downloader is using this output directory. The lock is ${lockPath}.`,
       );
     }
 
     throw error;
   }
 
-  await handle.writeFile(
-    JSON.stringify({ createdAt: new Date().toISOString(), pid: process.pid }),
-    "utf8",
-  );
-  await handle.sync();
   let released = false;
 
   return {
@@ -38,16 +44,12 @@ export async function acquireOutputLock(
       }
 
       released = true;
-      await handle.close();
-      await unlink(lockPath).catch((error: unknown) => {
-        if (!(
-          error instanceof Error &&
-          "code" in error &&
-          error.code === "ENOENT"
-        )) {
-          throw error;
-        }
-      });
+
+      try {
+        database.exec("ROLLBACK;");
+      } finally {
+        database.close();
+      }
     },
   };
 }

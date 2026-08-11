@@ -12,7 +12,7 @@ import {
   type PhotoSource,
 } from "./photo-source.js";
 
-export interface PhotoPlusAlbum {
+interface PhotoPlusAlbum {
   albumId: number;
   itemCount: number;
   name: string;
@@ -21,10 +21,10 @@ export interface PhotoPlusAlbum {
   watermark: boolean;
 }
 
-export interface PhotoPlusPicture {
+interface PhotoPlusPicture {
   albumPictureId: number;
-  exifTimestampSeconds: number;
-  hash: string;
+  exifTimestampSeconds?: number | undefined;
+  sourceHash: string;
   height: number;
   id: number;
   name: string;
@@ -34,10 +34,19 @@ export interface PhotoPlusPicture {
   width: number;
 }
 
-export interface PhotoPlusAlbumPage {
+interface PhotoPlusAlbumPage {
   photos: PhotoPlusPicture[];
   totalPages: number;
   totalPhotos: number;
+}
+
+interface OriginCacheEntry {
+  albumPictureId: number;
+  height: number;
+  sizeBytes: number;
+  sourceHash: string;
+  url: URL;
+  width: number;
 }
 
 type PublicParameter = boolean | null | number | string;
@@ -49,48 +58,67 @@ export interface PhotoPlusClientOptions {
 }
 
 const API_ORIGIN = "https://live.photoplus.cn";
+const ALBUM_LIST_LIMIT = 1_000;
+const ALBUM_PAGE_SIZE = 200;
+const MAX_ACTIVITY_ALBUMS = 500;
+const MAX_ACTIVITY_PHOTOS = 100_000;
+const MAX_ALBUM_PHOTOS = 50_000;
+const MAX_DISCOVERY_PAGE_REQUESTS = 1_000;
+const MAX_METADATA_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_NAME_CHARACTERS = 1_024;
+const MAX_ORIGIN_URL_CHARACTERS = 8_192;
+const MAX_SOURCE_HASH_CHARACTERS = 256;
+const MAX_NUMERIC_STRING_CHARACTERS = 16;
+const MAX_RETRY_AFTER_MILLISECONDS = 24 * 60 * 60 * 1_000;
 
 // This is public client material embedded in PhotoPlus's browser application.
 // It is not a user credential and may change without notice.
 const PUBLIC_CLIENT_SIGNING_SUFFIX = "laxiaoheiwu";
 
+const safeIntegerSchema = z.number().int().safe();
+const nonnegativeSafeIntegerSchema = safeIntegerSchema.nonnegative();
+const positiveSafeIntegerSchema = safeIntegerSchema.positive();
+
 const albumSchema = z.object({
-  album_id: z.number().int().positive(),
-  item_num: z.number().int().nonnegative(),
-  name: z.string(),
-  pic_num: z.number().int().nonnegative(),
-  pic_sort: z.number().int(),
+  album_id: positiveSafeIntegerSchema,
+  item_num: nonnegativeSafeIntegerSchema,
+  name: z.string().max(MAX_NAME_CHARACTERS),
+  pic_num: nonnegativeSafeIntegerSchema,
+  pic_sort: safeIntegerSchema,
   watermarkFlag: z.boolean(),
 });
 
 const albumListResponseSchema = z.object({
-  result: z.array(albumSchema),
+  result: z.array(albumSchema).max(ALBUM_LIST_LIMIT),
   success: z.literal(true),
 });
 
 const numericValueSchema = z
-  .union([z.number(), z.string().regex(/^\d+$/u)])
+  .union([
+    z.number(),
+    z.string().max(MAX_NUMERIC_STRING_CHARACTERS).regex(/^\d+$/u),
+  ])
   .transform(Number)
-  .pipe(z.number().finite().nonnegative());
+  .pipe(nonnegativeSafeIntegerSchema);
 
 const pictureSchema = z.object({
-  album_pic_id: z.number().int().positive(),
-  exif_timestamp: numericValueSchema,
-  height: z.number().int().positive(),
-  id: z.number().int().positive(),
-  origin_img: z.string().min(1),
-  pic_hash: z.string().min(1),
-  pic_name: z.string().min(1),
-  pic_size: z.number().int().nonnegative(),
-  pic_up_index: z.number().int(),
-  width: z.number().int().positive(),
+  album_pic_id: positiveSafeIntegerSchema,
+  exif_timestamp: numericValueSchema.optional(),
+  height: positiveSafeIntegerSchema,
+  id: positiveSafeIntegerSchema,
+  origin_img: z.string().min(1).max(MAX_ORIGIN_URL_CHARACTERS),
+  pic_hash: z.string().min(1).max(MAX_SOURCE_HASH_CHARACTERS),
+  pic_name: z.string().min(1).max(MAX_NAME_CHARACTERS),
+  pic_size: nonnegativeSafeIntegerSchema,
+  pic_up_index: safeIntegerSchema,
+  width: positiveSafeIntegerSchema,
 });
 
 const albumPageResponseSchema = z.object({
   result: z.object({
-    pageTotal: z.number().int().nonnegative(),
-    pic_total: z.number().int().nonnegative(),
-    pics: z.array(pictureSchema),
+    pageTotal: nonnegativeSafeIntegerSchema,
+    pic_total: nonnegativeSafeIntegerSchema,
+    pics: z.array(pictureSchema).max(ALBUM_PAGE_SIZE),
   }),
   success: z.literal(true),
 });
@@ -114,6 +142,147 @@ function approvedOriginUrl(value: string): URL {
   return url;
 }
 
+function exactResponseBody(
+  body: ReadableStream<Uint8Array>,
+  expectedBytes: number,
+  photoId: number,
+  signal?: AbortSignal,
+): Readable {
+  const source = Readable.fromWeb(body);
+
+  return Readable.from(
+    (async function* () {
+      let receivedBytes = 0;
+
+      try {
+        for await (const value of source) {
+          const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
+          receivedBytes += chunk.byteLength;
+
+          if (receivedBytes > expectedBytes) {
+            throw new PhotoSourceError(
+              "invalid-response",
+              `Photo ${photoId} response exceeded its declared byte range`,
+            );
+          }
+
+          yield chunk;
+        }
+      } catch (error) {
+        if (signal?.aborted) {
+          throw signal.reason;
+        }
+
+        if (error instanceof PhotoSourceError) {
+          throw error;
+        }
+
+        throw new PhotoSourceError(
+          "transient",
+          `Photo ${photoId} response body failed during transfer`,
+          { cause: error },
+        );
+      } finally {
+        source.destroy();
+      }
+
+      if (receivedBytes !== expectedBytes) {
+        throw new PhotoSourceError(
+          "invalid-response",
+          `Photo ${photoId} response did not match its declared byte range`,
+        );
+      }
+    })(),
+  );
+}
+
+async function cancelResponseBody(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined);
+}
+
+async function readMetadataJson(
+  response: Response,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const contentLengthHeader = response.headers.get("content-length");
+
+  if (contentLengthHeader !== null) {
+    const contentLength = Number(contentLengthHeader);
+
+    if (
+      !/^\d+$/u.test(contentLengthHeader) ||
+      !Number.isSafeInteger(contentLength) ||
+      contentLength > MAX_METADATA_RESPONSE_BYTES
+    ) {
+      await cancelResponseBody(response);
+      throw new PhotoSourceError(
+        "invalid-response",
+        `PhotoPlus metadata response exceeds or has an invalid ${MAX_METADATA_RESPONSE_BYTES}-byte Content-Length`,
+      );
+    }
+  }
+
+  if (!response.body) {
+    throw new PhotoSourceError(
+      "invalid-response",
+      "PhotoPlus metadata response had an empty body",
+    );
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let receivedBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+
+      if (done) {
+        break;
+      }
+
+      if (value.byteLength > MAX_METADATA_RESPONSE_BYTES - receivedBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new PhotoSourceError(
+          "invalid-response",
+          `PhotoPlus metadata response exceeds ${MAX_METADATA_RESPONSE_BYTES} bytes`,
+        );
+      }
+
+      chunks.push(value);
+      receivedBytes += value.byteLength;
+    }
+  } catch (error) {
+    if (signal?.aborted) {
+      throw signal.reason;
+    }
+
+    if (error instanceof PhotoSourceError) {
+      throw error;
+    }
+
+    throw new PhotoSourceError(
+      "transient",
+      "PhotoPlus metadata response body failed during transfer",
+      { cause: error },
+    );
+  } finally {
+    reader.releaseLock();
+  }
+
+  try {
+    const bytes = Buffer.concat(chunks, receivedBytes);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return JSON.parse(text) as unknown;
+  } catch (error) {
+    throw new PhotoSourceError(
+      "invalid-response",
+      "PhotoPlus metadata response was not valid UTF-8 JSON",
+      { cause: error },
+    );
+  }
+}
+
 function retryAfterMilliseconds(response: Response): number | undefined {
   const value = response.headers.get("retry-after");
 
@@ -122,18 +291,43 @@ function retryAfterMilliseconds(response: Response): number | undefined {
   }
 
   const seconds = Number(value);
+  let milliseconds: number;
 
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(seconds * 1_000, 60_000);
+    milliseconds = seconds * 1_000;
+  } else {
+    const date = Date.parse(value);
+
+    if (!Number.isFinite(date)) {
+      return undefined;
+    }
+
+    milliseconds = Math.max(date - Date.now(), 0);
   }
 
-  const date = Date.parse(value);
-  return Number.isFinite(date)
-    ? Math.min(Math.max(date - Date.now(), 0), 60_000)
-    : undefined;
+  if (
+    !Number.isFinite(milliseconds) ||
+    milliseconds > MAX_RETRY_AFTER_MILLISECONDS
+  ) {
+    throw new PhotoSourceError(
+      "rate-limited",
+      "PhotoPlus returned an unreasonably long Retry-After delay",
+      { retryable: false },
+    );
+  }
+
+  return milliseconds;
 }
 
 function responseError(response: Response, context: string): PhotoSourceError {
+  if (response.status >= 300 && response.status < 400) {
+    return new PhotoSourceError(
+      "invalid-response",
+      `${context} returned an unexpected redirect (HTTP ${response.status})`,
+      { retryable: false },
+    );
+  }
+
   if (response.status === 429) {
     return new PhotoSourceError(
       "rate-limited",
@@ -200,29 +394,38 @@ function signParameters(
 export class PhotoPlusClient implements PhotoSource {
   readonly #fetch: Fetch;
   readonly #now: () => number;
-  readonly #originUrls = new Map<string, URL>();
+  readonly #origins = new Map<string, OriginCacheEntry>();
 
   constructor(options: PhotoPlusClientOptions = {}) {
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#now = options.now ?? Date.now;
   }
 
-  async listAlbums(
+  async #listAlbums(
     activityNo: number,
     signal?: AbortSignal,
   ): Promise<PhotoPlusAlbum[]> {
     const response = await this.#get(
       "/album/albums",
-      { activityNo, count: 1_000 },
+      { activityNo, count: ALBUM_LIST_LIMIT },
       signal,
     );
-    const body = albumListResponseSchema.safeParse(await response.json());
+    const body = albumListResponseSchema.safeParse(
+      await readMetadataJson(response, signal),
+    );
 
     if (!body.success) {
       throw new PhotoSourceError(
         "invalid-response",
         "PhotoPlus returned an unexpected album-list schema",
         { cause: body.error },
+      );
+    }
+
+    if (body.data.result.length >= ALBUM_LIST_LIMIT) {
+      throw new PhotoSourceError(
+        "invalid-response",
+        "PhotoPlus album list may be truncated at the public client limit",
       );
     }
 
@@ -236,7 +439,7 @@ export class PhotoPlusClient implements PhotoSource {
     }));
   }
 
-  async listAlbumPage(
+  async #listAlbumPage(
     albumId: number,
     page: number,
     pageSize: number,
@@ -254,7 +457,9 @@ export class PhotoPlusClient implements PhotoSource {
       },
       signal,
     );
-    const body = albumPageResponseSchema.safeParse(await response.json());
+    const body = albumPageResponseSchema.safeParse(
+      await readMetadataJson(response, signal),
+    );
 
     if (!body.success) {
       throw new PhotoSourceError(
@@ -267,7 +472,7 @@ export class PhotoPlusClient implements PhotoSource {
     const photos = body.data.result.pics.map((picture) => ({
       albumPictureId: picture.album_pic_id,
       exifTimestampSeconds: picture.exif_timestamp,
-      hash: picture.pic_hash,
+      sourceHash: picture.pic_hash,
       height: picture.height,
       id: picture.id,
       name: picture.pic_name,
@@ -276,10 +481,6 @@ export class PhotoPlusClient implements PhotoSource {
       sizeBytes: picture.pic_size,
       width: picture.width,
     }));
-
-    for (const photo of photos) {
-      this.#originUrls.set(`${albumId}:${photo.id}`, photo.originUrl);
-    }
 
     return {
       photos,
@@ -291,59 +492,162 @@ export class PhotoPlusClient implements PhotoSource {
   async discover(
     activityNo: number,
     signal?: AbortSignal,
+    maximumPhotos?: number,
   ): Promise<DiscoveredActivity> {
-    const albums = await this.listAlbums(activityNo, signal);
+    if (
+      maximumPhotos !== undefined &&
+      (!Number.isSafeInteger(maximumPhotos) ||
+        maximumPhotos <= 0 ||
+        maximumPhotos > MAX_ACTIVITY_PHOTOS)
+    ) {
+      throw new RangeError(
+        `Maximum photos must be between 1 and ${MAX_ACTIVITY_PHOTOS}`,
+      );
+    }
+
+    const albums = await this.#listAlbums(activityNo, signal);
     const photos: PhotoDescriptor[] = [];
-    const seen = new Set<number>();
-    const pageSize = 200;
+    const seen = new Set<string>();
+    const pageSize = ALBUM_PAGE_SIZE;
+    let declaredActivityPhotos = 0;
+    let pageRequests = 0;
+    const listPage = async (
+      albumId: number,
+      page: number,
+    ): Promise<PhotoPlusAlbumPage> => {
+      if (pageRequests >= MAX_DISCOVERY_PAGE_REQUESTS) {
+        throw new PhotoSourceError(
+          "invalid-response",
+          "PhotoPlus discovery exceeded the safe local page-request limit",
+        );
+      }
+
+      pageRequests += 1;
+      return this.#listAlbumPage(albumId, page, pageSize, signal);
+    };
+
+    if (maximumPhotos === undefined && albums.length > MAX_ACTIVITY_ALBUMS) {
+      throw new PhotoSourceError(
+        "invalid-response",
+        "PhotoPlus activity exceeds the safe local album limit",
+      );
+    }
+
+    if (maximumPhotos === undefined) {
+      for (const album of albums) {
+        if (
+          album.photoCount > MAX_ALBUM_PHOTOS ||
+          declaredActivityPhotos > MAX_ACTIVITY_PHOTOS - album.photoCount
+        ) {
+          throw new PhotoSourceError(
+            "invalid-response",
+            "PhotoPlus activity exceeds the safe local photo limit",
+          );
+        }
+
+        declaredActivityPhotos += album.photoCount;
+      }
+    }
 
     for (const album of albums) {
-      if (album.photoCount === 0) {
+      if (
+        album.photoCount === 0 ||
+        (maximumPhotos !== undefined && photos.length >= maximumPhotos)
+      ) {
         continue;
       }
 
-      const firstPage = await this.listAlbumPage(
-        album.albumId,
-        1,
-        pageSize,
-        signal,
-      );
-      const pages = [firstPage];
+      const firstPage = await listPage(album.albumId, 1);
 
-      for (let page = 2; page <= firstPage.totalPages; page += 1) {
-        pages.push(
-          await this.listAlbumPage(album.albumId, page, pageSize, signal),
+      if (
+        firstPage.totalPhotos !== album.photoCount ||
+        firstPage.totalPages !== Math.ceil(firstPage.totalPhotos / pageSize) ||
+        firstPage.photos.length > pageSize
+      ) {
+        throw new PhotoSourceError(
+          "invalid-response",
+          `PhotoPlus album ${album.albumId} returned inconsistent first-page totals`,
         );
       }
 
       let rank = 0;
+      let visitedPages = 0;
 
-      for (const [pageIndex, page] of pages.entries()) {
+      for (
+        let pageNumber = 1;
+        pageNumber <= firstPage.totalPages;
+        pageNumber += 1
+      ) {
+        const page =
+          pageNumber === 1
+            ? firstPage
+            : await listPage(album.albumId, pageNumber);
+
+        if (
+          page.totalPages !== firstPage.totalPages ||
+          page.totalPhotos !== firstPage.totalPhotos ||
+          page.photos.length > pageSize
+        ) {
+          throw new PhotoSourceError(
+            "invalid-response",
+            `PhotoPlus album ${album.albumId} returned inconsistent page ${pageNumber}`,
+          );
+        }
+
+        visitedPages = pageNumber;
+
         for (const picture of page.photos) {
-          if (seen.has(picture.id)) {
+          const deduplicationKey = `${album.albumId}:${picture.id}`;
+
+          if (seen.has(deduplicationKey)) {
             continue;
           }
 
-          seen.add(picture.id);
+          seen.add(deduplicationKey);
           rank += 1;
-          photos.push({
+          const descriptor: PhotoDescriptor = {
             albumId: album.albumId,
             albumName: album.name,
             albumPictureId: picture.albumPictureId,
             apiExifTimestampSeconds: picture.exifTimestampSeconds,
-            hash: picture.hash,
+            sourceHash: picture.sourceHash,
             height: picture.height,
             id: picture.id,
             name: picture.name,
-            page: pageIndex + 1,
+            page: pageNumber,
             rank,
             sizeBytes: picture.sizeBytes,
             width: picture.width,
+          };
+          photos.push(descriptor);
+          this.#origins.set(deduplicationKey, {
+            albumPictureId: descriptor.albumPictureId,
+            height: descriptor.height,
+            sizeBytes: descriptor.sizeBytes,
+            sourceHash: descriptor.sourceHash,
+            url: picture.originUrl,
+            width: descriptor.width,
           });
+
+          if (maximumPhotos !== undefined && photos.length >= maximumPhotos) {
+            break;
+          }
+        }
+
+        if (maximumPhotos !== undefined && photos.length >= maximumPhotos) {
+          break;
         }
       }
 
-      if (rank !== firstPage.totalPhotos || rank !== album.photoCount) {
+      const fetchedEveryPage = visitedPages === firstPage.totalPages;
+      const reachedLimit =
+        maximumPhotos !== undefined && photos.length >= maximumPhotos;
+
+      if (
+        fetchedEveryPage &&
+        !reachedLimit &&
+        (rank !== firstPage.totalPhotos || rank !== album.photoCount)
+      ) {
         throw new PhotoSourceError(
           "invalid-response",
           `PhotoPlus album ${album.albumId} changed while it was being discovered`,
@@ -366,7 +670,17 @@ export class PhotoPlusClient implements PhotoSource {
     offset: number,
     signal?: AbortSignal,
   ): Promise<OpenedPhoto> {
-    let originUrl = this.#originUrls.get(`${photo.albumId}:${photo.id}`);
+    const cacheKey = `${photo.albumId}:${photo.id}`;
+    const cached = this.#origins.get(cacheKey);
+    let originUrl =
+      cached &&
+      cached.albumPictureId === photo.albumPictureId &&
+      cached.sourceHash === photo.sourceHash &&
+      cached.sizeBytes === photo.sizeBytes &&
+      cached.width === photo.width &&
+      cached.height === photo.height
+        ? cached.url
+        : undefined;
 
     if (!originUrl) {
       originUrl = await this.#refreshOriginUrl(photo, signal);
@@ -375,11 +689,22 @@ export class PhotoPlusClient implements PhotoSource {
     let response = await this.#openOrigin(originUrl, offset, signal);
 
     if (response.status === 401 || response.status === 403) {
-      originUrl = await this.#refreshOriginUrl(photo, signal);
+      await cancelResponseBody(response);
+      const refreshedOriginUrl = await this.#refreshOriginUrl(photo, signal);
+
+      if (
+        refreshedOriginUrl.origin !== originUrl.origin ||
+        refreshedOriginUrl.pathname !== originUrl.pathname
+      ) {
+        offset = 0;
+      }
+
+      originUrl = refreshedOriginUrl;
       response = await this.#openOrigin(originUrl, offset, signal);
     }
 
     if (response.status !== 200 && response.status !== 206) {
+      await cancelResponseBody(response);
       throw responseError(response, `Original photo ${photo.id}`);
     }
 
@@ -390,7 +715,9 @@ export class PhotoPlusClient implements PhotoSource {
       );
     }
 
-    const contentLength = Number(response.headers.get("content-length"));
+    const contentLengthHeader = response.headers.get("content-length");
+    const contentLength =
+      contentLengthHeader === null ? undefined : Number(contentLengthHeader);
     const contentType = response.headers.get("content-type") ?? undefined;
 
     if (response.status === 206) {
@@ -398,6 +725,7 @@ export class PhotoPlusClient implements PhotoSource {
       const match = /^bytes (\d+)-(\d+)\/(\d+)$/u.exec(contentRange ?? "");
 
       if (!match) {
+        await cancelResponseBody(response);
         throw new PhotoSourceError(
           "invalid-response",
           `Invalid partial response for photo ${photo.id}`,
@@ -405,9 +733,24 @@ export class PhotoPlusClient implements PhotoSource {
       }
 
       const startByte = Number(match[1]);
+      const endByte = Number(match[2]);
       const totalBytes = Number(match[3]);
+      const partialContentLength = Number(contentLengthHeader);
 
-      if (startByte !== offset || !Number.isSafeInteger(totalBytes)) {
+      if (
+        startByte !== offset ||
+        !Number.isSafeInteger(startByte) ||
+        !Number.isSafeInteger(endByte) ||
+        !Number.isSafeInteger(totalBytes) ||
+        endByte < startByte ||
+        endByte !== totalBytes - 1 ||
+        totalBytes !== photo.sizeBytes ||
+        contentLengthHeader === null ||
+        !/^\d+$/u.test(contentLengthHeader) ||
+        !Number.isSafeInteger(partialContentLength) ||
+        partialContentLength !== endByte - startByte + 1
+      ) {
+        await cancelResponseBody(response);
         throw new PhotoSourceError(
           "invalid-response",
           `Mismatched partial response for photo ${photo.id}`,
@@ -415,7 +758,12 @@ export class PhotoPlusClient implements PhotoSource {
       }
 
       return {
-        body: Readable.fromWeb(response.body as ReadableStream<Uint8Array>),
+        body: exactResponseBody(
+          response.body as ReadableStream<Uint8Array>,
+          partialContentLength,
+          photo.id,
+          signal,
+        ),
         contentType,
         mode: "partial",
         startByte,
@@ -423,15 +771,30 @@ export class PhotoPlusClient implements PhotoSource {
       };
     }
 
+    if (
+      contentLengthHeader !== null &&
+      (!/^\d+$/u.test(contentLengthHeader) ||
+        !Number.isSafeInteger(contentLength) ||
+        contentLength !== photo.sizeBytes)
+    ) {
+      await cancelResponseBody(response);
+      throw new PhotoSourceError(
+        "invalid-response",
+        `Mismatched full response for photo ${photo.id}`,
+      );
+    }
+
     return {
-      body: Readable.fromWeb(response.body as ReadableStream<Uint8Array>),
+      body: exactResponseBody(
+        response.body as ReadableStream<Uint8Array>,
+        photo.sizeBytes,
+        photo.id,
+        signal,
+      ),
       contentType,
       mode: "full",
       startByte: 0,
-      totalBytes:
-        Number.isSafeInteger(contentLength) && contentLength >= 0
-          ? contentLength
-          : photo.sizeBytes,
+      totalBytes: photo.sizeBytes,
     };
   }
 
@@ -439,10 +802,10 @@ export class PhotoPlusClient implements PhotoSource {
     photo: PhotoDescriptor,
     signal?: AbortSignal,
   ): Promise<URL> {
-    const page = await this.listAlbumPage(
+    const page = await this.#listAlbumPage(
       photo.albumId,
       photo.page,
-      200,
+      ALBUM_PAGE_SIZE,
       signal,
     );
     const refreshed = page.photos.find(
@@ -455,6 +818,28 @@ export class PhotoPlusClient implements PhotoSource {
         `Photo ${photo.id} disappeared while refreshing its URL`,
       );
     }
+
+    if (
+      refreshed.albumPictureId !== photo.albumPictureId ||
+      refreshed.sourceHash !== photo.sourceHash ||
+      refreshed.sizeBytes !== photo.sizeBytes ||
+      refreshed.width !== photo.width ||
+      refreshed.height !== photo.height
+    ) {
+      throw new PhotoSourceError(
+        "invalid-response",
+        `Photo ${photo.id} changed identity while refreshing its URL`,
+      );
+    }
+
+    this.#origins.set(`${photo.albumId}:${photo.id}`, {
+      albumPictureId: refreshed.albumPictureId,
+      height: refreshed.height,
+      sizeBytes: refreshed.sizeBytes,
+      sourceHash: refreshed.sourceHash,
+      url: refreshed.originUrl,
+      width: refreshed.width,
+    });
 
     return refreshed.originUrl;
   }
@@ -470,7 +855,7 @@ export class PhotoPlusClient implements PhotoSource {
           accept: "image/*",
           ...(offset > 0 ? { range: `bytes=${offset}-` } : {}),
         },
-        redirect: "error",
+        redirect: "manual",
         signal: requestSignal(signal, 120_000),
       });
     } catch (error) {
@@ -505,7 +890,7 @@ export class PhotoPlusClient implements PhotoSource {
     try {
       response = await this.#fetch(url, {
         headers: { accept: "application/json" },
-        redirect: "error",
+        redirect: "manual",
         signal: requestSignal(signal, 15_000),
       });
     } catch (error) {
@@ -521,6 +906,7 @@ export class PhotoPlusClient implements PhotoSource {
     }
 
     if (!response.ok) {
+      await cancelResponseBody(response);
       throw responseError(response, "PhotoPlus metadata request");
     }
 

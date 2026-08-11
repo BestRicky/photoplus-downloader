@@ -3,7 +3,8 @@ dist/
 coverage/
 .DS_Store
 
-# Downloaded media and resumable state must never be committed.
+# The default download location and resumable state must never be committed.
+# Custom --output directories need their own repository-local ignore rule.
 downloads/
 *.part
 .photoplus/

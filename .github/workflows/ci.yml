@@ -10,11 +10,20 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       matrix:
-        timezone: [UTC, Asia/Shanghai]
+        include:
+          - os: ubuntu-latest
+            node: 22.12.0
+            timezone: UTC
+          - os: ubuntu-latest
+            node: 24
+            timezone: Asia/Shanghai
+          - os: macos-latest
+            node: 24
+            timezone: Asia/Shanghai
     env:
       TZ: ${{ matrix.timezone }}
     steps:
@@ -24,10 +33,14 @@ jobs:
           version: 10.33.2
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
       - run: pnpm check
-      - run: pnpm test
+      - name: Run tests with live PhotoPlus hosts blocked
+        env:
+          NODE_OPTIONS: --import=${{ github.workspace }}/scripts/ensure-offline-tests.mjs
+        run: pnpm test
       - run: pnpm build
+      - run: pnpm pack:check

@@ -30,4 +30,20 @@ describe("buildRelativeOutputPath", () => {
       }),
     ).toBe("unknown-date/Unsorted__album-42/0001__pic-7__photo.jpg");
   });
+
+  it("keeps Unicode album and photo segments below filesystem byte limits", () => {
+    const relativePath = buildRelativeOutputPath({
+      albumId: Number.MAX_SAFE_INTEGER,
+      albumName: "相册😀".repeat(100),
+      captureDate: "2026-08-04",
+      extension: "jpeg",
+      photoId: Number.MAX_SAFE_INTEGER,
+      photoName: `${"照片😀".repeat(100)}.jpeg`,
+      rank: Number.MAX_SAFE_INTEGER,
+    });
+    const [, album, filename] = relativePath.split("/");
+
+    expect(Buffer.byteLength(album!, "utf8")).toBeLessThanOrEqual(240);
+    expect(Buffer.byteLength(filename!, "utf8")).toBeLessThanOrEqual(240);
+  });
 });

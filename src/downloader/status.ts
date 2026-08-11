@@ -1,8 +1,11 @@
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
-import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+
+import { sha256Handle } from "./integrity.js";
+import {
+  inspectSafeOutput,
+  openExistingRegularReadOnlyFile,
+  resolveContainedExistingFile,
+} from "./safe-output.js";
 
 export interface DownloadStatus {
   complete: number;
@@ -41,20 +44,22 @@ interface CompletedRow {
   size_bytes: number;
 }
 
-function openManifest(outputDirectory: string): DatabaseSync {
-  const databasePath = path.join(
-    path.resolve(outputDirectory),
-    ".photoplus",
-    "manifest.sqlite",
-  );
+async function openManifest(outputDirectory: string): Promise<{
+  database: DatabaseSync;
+  outputRoot: string;
+}> {
+  const { databasePath, outputRoot } = await inspectSafeOutput(outputDirectory);
 
-  return new DatabaseSync(databasePath, { readOnly: true });
+  return {
+    database: new DatabaseSync(databasePath, { readOnly: true }),
+    outputRoot,
+  };
 }
 
 export async function readDownloadStatus(
   outputDirectory: string,
 ): Promise<DownloadStatus> {
-  const database = openManifest(outputDirectory);
+  const { database } = await openManifest(outputDirectory);
 
   try {
     const row = database
@@ -62,10 +67,10 @@ export async function readDownloadStatus(
         `
           SELECT
             COUNT(*) AS total,
-            SUM(CASE WHEN status = 'discovered' THEN 1 ELSE 0 END) AS discovered,
-            SUM(CASE WHEN status = 'downloading' THEN 1 ELSE 0 END) AS downloading,
-            SUM(CASE WHEN status = 'complete' THEN 1 ELSE 0 END) AS complete,
-            SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+            COALESCE(SUM(CASE WHEN status = 'discovered' THEN 1 ELSE 0 END), 0) AS discovered,
+            COALESCE(SUM(CASE WHEN status = 'downloading' THEN 1 ELSE 0 END), 0) AS downloading,
+            COALESCE(SUM(CASE WHEN status = 'complete' THEN 1 ELSE 0 END), 0) AS complete,
+            COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
             COALESCE(SUM(expected_size_bytes), 0) AS expected_bytes,
             COALESCE(SUM(size_bytes), 0) AS downloaded_bytes
           FROM photos
@@ -87,22 +92,11 @@ export async function readDownloadStatus(
   }
 }
 
-async function sha256File(filePath: string): Promise<string> {
-  const hash = createHash("sha256");
-
-  for await (const chunk of createReadStream(filePath)) {
-    hash.update(chunk);
-  }
-
-  return hash.digest("hex");
-}
-
 export async function verifyDownload(
   outputDirectory: string,
   onProgress?: ((verified: number, total: number) => void) | undefined,
 ): Promise<VerificationResult> {
-  const outputRoot = await realpath(path.resolve(outputDirectory));
-  const database = openManifest(outputRoot);
+  const { database, outputRoot } = await openManifest(outputDirectory);
 
   try {
     const rows = database
@@ -119,55 +113,34 @@ export async function verifyDownload(
     let verified = 0;
 
     for (const row of rows) {
-      const candidate = path.resolve(outputRoot, row.final_path);
-      const relative = path.relative(outputRoot, candidate);
-
-      if (
-        relative.startsWith("..") ||
-        path.isAbsolute(relative) ||
-        relative === ""
-      ) {
-        issues.push({
-          path: row.final_path,
-          reason: "path escapes output root",
-        });
-        continue;
-      }
-
       try {
-        const file = await lstat(candidate);
+        const candidate = await resolveContainedExistingFile(
+          outputRoot,
+          row.final_path,
+        );
+        const handle = await openExistingRegularReadOnlyFile(candidate);
 
-        if (!file.isFile() || file.isSymbolicLink()) {
-          issues.push({ path: row.final_path, reason: "not a regular file" });
-          continue;
+        try {
+          const file = await handle.stat();
+
+          if (file.size !== row.size_bytes) {
+            issues.push({
+              path: row.final_path,
+              reason: "byte length mismatch",
+            });
+            continue;
+          }
+
+          if ((await sha256Handle(handle, file.size)) !== row.sha256) {
+            issues.push({ path: row.final_path, reason: "SHA-256 mismatch" });
+            continue;
+          }
+
+          verified += 1;
+          onProgress?.(verified, rows.length);
+        } finally {
+          await handle.close();
         }
-
-        const resolved = await realpath(candidate);
-        const resolvedRelative = path.relative(outputRoot, resolved);
-
-        if (
-          resolvedRelative.startsWith("..") ||
-          path.isAbsolute(resolvedRelative)
-        ) {
-          issues.push({
-            path: row.final_path,
-            reason: "symlinked parent escapes root",
-          });
-          continue;
-        }
-
-        if (file.size !== row.size_bytes) {
-          issues.push({ path: row.final_path, reason: "byte length mismatch" });
-          continue;
-        }
-
-        if ((await sha256File(candidate)) !== row.sha256) {
-          issues.push({ path: row.final_path, reason: "SHA-256 mismatch" });
-          continue;
-        }
-
-        verified += 1;
-        onProgress?.(verified, rows.length);
       } catch (error) {
         issues.push({
           path: row.final_path,

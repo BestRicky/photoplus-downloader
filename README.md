@@ -20,18 +20,27 @@ does not license photos, event metadata, PhotoPlus APIs, or trademarks.
 - Downloads `origin_img` originals, never thumbnails.
 - Reads embedded `DateTimeOriginal`/`CreateDate` without shifting a camera's
   timezone-free wall-clock date.
-- Falls back to the API EXIF timestamp in an explicit event timezone, then an
-  album date, then `unknown-date`.
+- Falls back to the API EXIF timestamp in an explicit event timezone, then a
+  trusted album date supplied by the source, then `unknown-date`. The public
+  adapter does not guess dates from album names or upload paths.
 - Writes safe, deterministic paths and never trusts remote filenames as paths.
 - Streams each file through a `.part` file, validates byte length and media
-  magic, calculates SHA-256, and records resumable state in local SQLite.
+  magic, calculates SHA-256, and records resumable state in local SQLite. A
+  full-size part is publishable only after the source stream reaches a clean
+  EOF, the file is synced, and that confirmation is durably recorded.
 - Keeps signed CDN URLs in memory only and strips them from logs and manifests.
 - Defaults to one download at a time and rejects concurrency above three.
+- Uses a separate SQLite exclusive lock so only one downloader can mutate an
+  output directory; the OS releases that lock automatically if the process
+  exits or is killed.
 
 ## Requirements
 
 - Node.js 22.12 or newer
 - pnpm 10
+- macOS or Linux on a local POSIX filesystem. Shared/NAS output trees or paths
+  with extended ACL entries granting another user access are outside the
+  supported secure-file-handling boundary.
 
 ```bash
 pnpm install
@@ -53,8 +62,9 @@ node dist/cli.js download ACTIVITY_NO \
   --output ./downloads/ACTIVITY_NO
 ```
 
-For a first live check, `--limit 1` downloads one photo. Re-running without the
-limit resumes the same output directory and skips completed files.
+After confirming authorization, use `--limit 1` for a first live safety check.
+Re-running without the limit resumes the same output directory and skips
+completed files.
 
 Check local progress without contacting PhotoPlus, then perform a full local
 size/SHA-256 verification:
@@ -77,13 +87,25 @@ downloads/ACTIVITY_NO/
 ├── unknown-date/
 └── .photoplus/
     ├── manifest.sqlite
+    ├── publish/*.stage
     └── tmp/*.part
 ```
 
 `.photoplus` contains local recovery and integrity data. It can include event
 and photo identifiers, original filenames, EXIF dates, and hashes. Do not
-publish it. Download directories, databases, manifests, logs, archives, and
-environment files are excluded by `.gitignore`.
+publish it. The repository's `.gitignore` automatically excludes the default
+top-level `downloads/` directory, databases, manifests, logs, archives, and
+environment files. If `--output` points anywhere else inside a Git worktree,
+add that exact directory to `.gitignore` or `.git/info/exclude` and verify that
+Git ignores it before downloading. The CLI refuses an in-worktree output path
+that `git check-ignore` does not confirm as ignored.
+
+Before publishing a verified photo at its final path, the downloader makes a
+full staging copy under the private `.photoplus/publish/` directory and then
+uses a no-clobber hard link. This makes a process or power interruption
+recoverable without exposing a partial final file. Plan free space for the
+remaining download bytes plus one full-photo staging copy per concurrent
+download.
 
 ## Safety model
 
@@ -119,4 +141,6 @@ pnpm build
 ```
 
 Tests use synthetic metadata and images and must not contact a live album. See
-[CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+[CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). CI preloads an
+offline gate that rejects access to the live PhotoPlus API and CDN from every
+Node test process.

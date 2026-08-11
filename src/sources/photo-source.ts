@@ -9,12 +9,17 @@ export type PhotoSourceErrorCode =
 
 export class PhotoSourceError extends Error {
   readonly code: PhotoSourceErrorCode;
+  readonly #retryable: boolean | undefined;
   readonly retryAfterMs: number | undefined;
 
   constructor(
     code: PhotoSourceErrorCode,
     message: string,
-    options: { cause?: unknown; retryAfterMs?: number | undefined } = {},
+    options: {
+      cause?: unknown;
+      retryable?: boolean | undefined;
+      retryAfterMs?: number | undefined;
+    } = {},
   ) {
     super(
       message,
@@ -22,11 +27,15 @@ export class PhotoSourceError extends Error {
     );
     this.name = "PhotoSourceError";
     this.code = code;
+    this.#retryable = options.retryable;
     this.retryAfterMs = options.retryAfterMs;
   }
 
   get retryable(): boolean {
-    return this.code === "rate-limited" || this.code === "transient";
+    return (
+      this.#retryable ??
+      (this.code === "rate-limited" || this.code === "transient")
+    );
   }
 }
 
@@ -42,7 +51,7 @@ export interface PhotoDescriptor {
   albumName: string;
   albumPictureId: number;
   apiExifTimestampSeconds?: number | undefined;
-  hash: string;
+  sourceHash: string;
   height: number;
   id: number;
   name: string;
@@ -69,6 +78,7 @@ export interface PhotoSource {
   discover(
     activityNo: number,
     signal?: AbortSignal,
+    maximumPhotos?: number,
   ): Promise<DiscoveredActivity>;
   open(
     photo: PhotoDescriptor,
