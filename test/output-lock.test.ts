@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { access, chmod, mkdir } from "node:fs/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { access, chmod, mkdir, symlink } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -113,11 +113,41 @@ describe("output lock", () => {
     const outputDirectory = await useTemporaryDirectory();
     const layout = await prepareSafeOutput(outputDirectory);
     const lock = await acquireOutputLock(layout.managedDirectory);
+    const managedAlias = path.join(outputDirectory, "managed-alias");
+    await symlink(layout.managedDirectory, managedAlias);
 
     try {
-      await expect(acquireOutputLock(layout.managedDirectory)).rejects.toThrow(
+      await expect(acquireOutputLock(managedAlias)).rejects.toThrow(
         /Another downloader/iu,
       );
+
+      const projectRoot = path.resolve(import.meta.dirname, "..");
+      const lockModule = pathToFileURL(
+        path.join(projectRoot, "src/downloader/output-lock.ts"),
+      ).href;
+      const probe = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "--input-type=module",
+          "--eval",
+          `
+            const { acquireOutputLock } = await import(${JSON.stringify(lockModule)});
+            try {
+              const acquired = await acquireOutputLock(${JSON.stringify(layout.managedDirectory)});
+              await acquired.release();
+              process.stdout.write("ACQUIRED\\n");
+            } catch {
+              process.stdout.write("BLOCKED\\n");
+            }
+          `,
+        ],
+        { cwd: projectRoot, encoding: "utf8" },
+      );
+
+      expect(probe.status).toBe(0);
+      expect(probe.stdout).toBe("BLOCKED\n");
     } finally {
       await lock.release();
     }
