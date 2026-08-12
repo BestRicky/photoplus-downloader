@@ -13,9 +13,12 @@ import { Readable } from "node:stream";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { downloadActivity } from "../src/downloader/index.js";
+import {
+  downloadActivity,
+  withoutExifrPhotoUploadPrompt,
+} from "../src/downloader/index.js";
 import {
   readDownloadStatus,
   verifyDownload,
@@ -75,6 +78,28 @@ async function leaveCompleteBoundPart(
 }
 
 describe("downloadActivity", () => {
+  it("suppresses an EXIF dependency prompt to upload the photo", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      await withoutExifrPhotoUploadPrompt(async () => {
+        console.warn(
+          "ILOC box has more than one extent but we're only processing one\n" +
+            "Please create an issue at https://github.com/MikeKovarik/exifr with this file",
+        );
+      });
+
+      expect(warning).not.toHaveBeenCalled();
+
+      console.warn("A different EXIF warning that must remain visible");
+      expect(warning).toHaveBeenCalledWith(
+        "A different EXIF warning that must remain visible",
+      );
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it("downloads one synthetic original and files it by the API EXIF date", async () => {
     const outputDirectory = await useTemporaryDirectory();
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);

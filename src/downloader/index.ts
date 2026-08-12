@@ -73,13 +73,52 @@ interface EmbeddedExif {
   DateTimeOriginal?: unknown;
 }
 
+const EXIFR_PHOTO_UPLOAD_PROMPT =
+  "https://github.com/MikeKovarik/exifr with this file";
+let embeddedExifReadQueue = Promise.resolve();
+
+export async function withoutExifrPhotoUploadPrompt<T>(
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previousRead = embeddedExifReadQueue;
+  let releaseRead!: () => void;
+  embeddedExifReadQueue = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  await previousRead;
+
+  const originalWarn = console.warn;
+  const filteredWarn = (...arguments_: Parameters<typeof console.warn>) => {
+    const message = arguments_
+      .filter((argument): argument is string => typeof argument === "string")
+      .join(" ");
+
+    if (!message.includes(EXIFR_PHOTO_UPLOAD_PROMPT)) {
+      originalWarn(...arguments_);
+    }
+  };
+  console.warn = filteredWarn;
+
+  try {
+    return await operation();
+  } finally {
+    if (console.warn === filteredWarn) {
+      console.warn = originalWarn;
+    }
+
+    releaseRead();
+  }
+}
+
 async function readEmbeddedExif(filePath: string): Promise<EmbeddedExif> {
   try {
-    const embedded = (await exifr.parse(filePath, {
-      pick: ["DateTimeOriginal", "CreateDate"],
-      reviveValues: false,
-      translateValues: false,
-    })) as EmbeddedExif | undefined;
+    const embedded = (await withoutExifrPhotoUploadPrompt(() =>
+      exifr.parse(filePath, {
+        pick: ["DateTimeOriginal", "CreateDate"],
+        reviveValues: false,
+        translateValues: false,
+      }),
+    )) as EmbeddedExif | undefined;
 
     return embedded ?? {};
   } catch {

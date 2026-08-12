@@ -7,7 +7,13 @@ pnpm format:check
 pnpm check
 pnpm test
 pnpm build
+pnpm check:skill
+pnpm pack:check
 ```
+
+When TypeScript source or production dependencies change, run
+`pnpm build:skill` first and commit the regenerated skill CLI and third-party
+notices. `check:skill` must pass without modifying them.
 
 Tests and examples must be synthetic or irreversibly redacted. They must not
 contact `live.photoplus.cn` or `pb.plusx.cn`, contain a real activity/album/photo

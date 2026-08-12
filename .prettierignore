@@ -1,6 +1,7 @@
 node_modules/
 dist/
 coverage/
+skills/photoplus-downloader/scripts/photoplus-downloader.mjs
 downloads/
 .photoplus/
 pnpm-lock.yaml

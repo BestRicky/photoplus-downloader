@@ -43,4 +43,5 @@ jobs:
           NODE_OPTIONS: --import=${{ github.workspace }}/scripts/ensure-offline-tests.mjs
         run: pnpm test
       - run: pnpm build
+      - run: pnpm check:skill
       - run: pnpm pack:check

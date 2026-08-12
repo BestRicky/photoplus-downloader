@@ -1,0 +1,4 @@
+interface:
+  display_name: "PhotoPlus Downloader"
+  short_description: "Download authorized PhotoPlus originals safely"
+  default_prompt: "Use $photoplus-downloader to inspect and safely archive an authorized PhotoPlus live album, organize originals by capture date, and verify the local archive."
