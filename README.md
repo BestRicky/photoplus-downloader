@@ -40,15 +40,14 @@ Omit `--global` for a project-local installation. After the repository is
 published, the same installer can use its GitHub source:
 
 ```bash
-npx skills@latest add <OWNER>/photoplus-downloader \
+npx skills@latest add BestRicky/photoplus-downloader \
   --skill photoplus-downloader \
   --agent codex \
   --global \
   --copy
 ```
 
-Replace `<OWNER>` with the repository owner after publication. The open
-[skills CLI](https://github.com/vercel-labs/skills) copies the complete skill,
+The open [skills CLI](https://github.com/vercel-labs/skills) copies the complete skill,
 including its bundled Node.js CLI and third-party notices. End users do not need
 pnpm, `node_modules`, or a separate source checkout. Start a new Codex task if a
 newly installed skill is not visible in the current task.
